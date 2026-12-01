@@ -1,7 +1,8 @@
-﻿param([string]$Path)
+﻿param([string]$Path, [string]$Folder)
 # SebSandbox - test programów w Windows Sandbox.
 #   bez -Path : okno główne (wybór pliku, przeciąganie, ostatnie testy)
 #   z -Path   : okno opcji dla wskazanego pliku (menu kontekstowe, przeciągnięcie na skrót)
+#   z -Folder : konsola PowerShell w piaskownicy z tym folderem podłączonym z pełnym dostępem (menu kontekstowe folderu)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 Add-Type -Namespace SebSbHost -Name Native -MemberDefinition @'
@@ -73,42 +74,6 @@ function Get-IsoImage([string]$p) {
     return $null
 }
 $isoFolderText = 'Plik z obrazu ISO - podłączę cały obraz (tylko do odczytu)'
-# biblioteki uruchomieniowe dla gier (piaskownica startuje z czystego Windowsa - bez MSVCP140.dll, d3dx9 itd.):
-# pobierane raz do Kit\Redist, instalowane po cichu w piaskownicy przed testem (Inside.ps1)
-function Initialize-Redist {
-    $rd = Join-Path $kit 'Redist'
-    $need = @(
-        @{ File = 'vc_redist.x64.exe'; Url = 'https://aka.ms/vs/17/release/vc_redist.x64.exe' }
-        @{ File = 'vc_redist.x86.exe'; Url = 'https://aka.ms/vs/17/release/vc_redist.x86.exe' }
-    ) | Where-Object { -not (Test-Path -LiteralPath (Join-Path $rd $_.File)) }
-    $dx = -not (Test-Path -LiteralPath (Join-Path $rd 'DirectX\DXSETUP.exe'))
-    if (-not $need -and -not $dx) { return }
-    $w = New-Object System.Windows.Forms.Form
-    $w.Text = 'SebSandbox'; $w.TopMost = $true; $w.Size = '520,120'; $w.StartPosition = 'CenterScreen'; $w.FormBorderStyle = 'FixedDialog'; $w.ControlBox = $false
-    $wl = New-Object System.Windows.Forms.Label; $wl.Dock = 'Fill'; $wl.TextAlign = 'MiddleCenter'
-    $wl.Text = "Pierwsze uruchomienie: pobieram biblioteki dla gier (Visual C++, DirectX, ok. 150 MB).`nPotem będą instalowane w piaskownicy automatycznie."
-    $w.Controls.Add($wl); $w.Show(); $w.Refresh()
-    $err = @()
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        New-Item -ItemType Directory -Path $rd -Force | Out-Null
-        foreach ($n in $need) {
-            try { Invoke-WebRequest -Uri $n.Url -OutFile (Join-Path $rd $n.File) -UseBasicParsing -ErrorAction Stop }
-            catch { $err += "$($n.File): $($_.Exception.Message)"; Remove-Item -LiteralPath (Join-Path $rd $n.File) -Force -ErrorAction SilentlyContinue }
-        }
-        if ($dx) {
-            $tmp = Join-Path $env:TEMP 'directx_Jun2010_redist.exe'
-            try {
-                Invoke-WebRequest -Uri 'https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe' -OutFile $tmp -UseBasicParsing -ErrorAction Stop
-                $p = Start-Process -FilePath $tmp -ArgumentList '/Q', "/T:`"$(Join-Path $rd 'DirectX')`"" -Wait -PassThru
-                if (-not (Test-Path -LiteralPath (Join-Path $rd 'DirectX\DXSETUP.exe'))) { throw "rozpakowanie nie powiodło się (kod $($p.ExitCode))" }
-            } catch { $err += "DirectX: $($_.Exception.Message)" }
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        }
-    } finally { $w.Close() }
-    if ($err) { [void](Msg ("Nie udało się pobrać części bibliotek - test ruszy bez nich, spróbuję przy następnym uruchomieniu.`n`n" + ($err -join "`n")) 'OK' 'Warning') }
-}
-
 function Start-Run([string]$File, $o) {
     $Internet = [bool]$o.Internet; $WholeFolder = [bool]$o.Folder
     $name = [IO.Path]::GetFileName($File)
@@ -190,7 +155,6 @@ function Start-Run([string]$File, $o) {
     } else {
         Copy-Item -LiteralPath $full -Destination (Join-Path $in $safe)
     }
-    try { Initialize-Redist } catch { }
     if (Test-Path -LiteralPath $kit) {
         $extra += "<MappedFolder><HostFolder>$(Esc $kit)</HostFolder><SandboxFolder>C:\Test\Kit</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>"
     }
@@ -221,6 +185,53 @@ function Start-Run([string]$File, $o) {
     if ($WholeFolder) { $mode += ', z folderem' }
     [IO.File]::WriteAllText((Join-Path $run 'info.txt'), "$full`r`n$mode", $utf8)
 
+    try { Start-Process -FilePath $wsbPath -ErrorAction Stop }
+    catch {
+        [void](Msg "Nie udało się uruchomić Windows Sandbox. Sprawdź, czy funkcja jest włączona (instalator SebSandbox to sprawdza).`n`n$($_.Exception.Message)" 'OK' 'Error')
+        Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    $run
+}
+
+# ---------------------------------------------------------------- konsola w piaskownicy z folderem (pełny dostęp)
+function Start-ConsoleRun([string]$Dir, [bool]$Internet) {
+    $full = [IO.Path]::GetFullPath($Dir)
+    if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+    $leaf = if ($full.Length -le 3) { 'Dysk_' + $full.Substring(0, 1) } else { Split-Path -Leaf $full }
+    $safe = $leaf -replace '[^\w\.\-]', '_'
+    $run  = Join-Path $runsDir ('{0}_konsola_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $safe)
+    $in   = Join-Path $run 'In'
+    New-Item -ItemType Directory -Path $in -Force | Out-Null
+    $utf8 = New-Object System.Text.UTF8Encoding $true
+    $sbDir = "C:\Users\WDAGUtilityAccount\Desktop\$leaf"
+    $swap = if ([SebSbHost.Native]::GetSystemMetrics(23) -ne 0) { '1' } else { '0' }
+    [IO.File]::WriteAllText((Join-Path $in 'mouse.txt'), $swap, $utf8)
+    [IO.File]::WriteAllText((Join-Path $in 'console.txt'), $sbDir, $utf8)
+    $net = if ($Internet) { 'Enable' } else { 'Disable' }
+    $wsb = @"
+<Configuration>
+  <vGPU>Enable</vGPU>
+  <MemoryInMB>8192</MemoryInMB>
+  <Networking>$net</Networking>
+  <ClipboardRedirection>Disable</ClipboardRedirection>
+  <AudioInput>Disable</AudioInput>
+  <VideoInput>Disable</VideoInput>
+  <PrinterRedirection>Disable</PrinterRedirection>
+  <MappedFolders>
+    <MappedFolder><HostFolder>$(Esc $in)</HostFolder><SandboxFolder>C:\Test\In</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
+    <MappedFolder><HostFolder>$(Esc $tools)</HostFolder><SandboxFolder>C:\Test\Tools</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
+    <MappedFolder><HostFolder>$(Esc $full)</HostFolder><SandboxFolder>$(Esc $sbDir)</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Test\Tools\Console.ps1</Command>
+  </LogonCommand>
+</Configuration>
+"@
+    $wsbPath = Join-Path $run 'test.wsb'
+    [IO.File]::WriteAllText($wsbPath, $wsb, (New-Object System.Text.UTF8Encoding $false))
+    $mode = 'konsola, folder z zapisem, ' + $(if ($Internet) { 'z internetem' } else { 'bez internetu' })
+    [IO.File]::WriteAllText((Join-Path $run 'info.txt'), "$full`r`n$mode", $utf8)
     try { Start-Process -FilePath $wsbPath -ErrorAction Stop }
     catch {
         [void](Msg "Nie udało się uruchomić Windows Sandbox. Sprawdź, czy funkcja jest włączona (instalator SebSandbox to sprawdza).`n`n$($_.Exception.Message)" 'OK' 'Error')
@@ -381,6 +392,40 @@ function Show-ReportWindow([string]$run, [switch]$Background) {
     $form.Controls.Add($box); $form.Controls.Add($panel); $form.Controls.Add($status)
     $form.Add_FormClosed({ $timer.Stop() })
     [void]$form.ShowDialog()
+}
+
+# ---------------------------------------------------------------- tryb: folder wskazany (konsola w piaskownicy)
+if ($Folder) {
+    $Folder = $Folder.Trim().Trim('"')
+    if ($Folder -match '^[A-Za-z]:$') { $Folder += '\' }
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { [void](Msg "To nie jest folder:`n$Folder" 'OK' 'Warning'); exit }
+    $Folder = [IO.Path]::GetFullPath($Folder)
+    $opt = Get-Opt
+    $cf = New-Object System.Windows.Forms.Form
+    $cf.Text = 'SebSandbox - konsola'; $cf.Font = $font
+    if ($appIcon) { $cf.Icon = $appIcon }
+    $cf.Size = New-Object System.Drawing.Size(560, 230)
+    $cf.StartPosition = 'CenterScreen'; $cf.FormBorderStyle = 'FixedDialog'; $cf.MaximizeBox = $false; $cf.MinimizeBox = $false; $cf.TopMost = $true
+    $l1 = New-Object System.Windows.Forms.Label
+    $l1.Text = "Folder: $Folder"; $l1.Location = '15,15'; $l1.Size = '520,20'; $l1.AutoEllipsis = $true
+    $l2 = New-Object System.Windows.Forms.Label
+    $l2.Text = "Pełny dostęp: zmiany zrobione w piaskownicy w tym folderze (zapis, usuwanie) trafiają do prawdziwego folderu na komputerze. W piaskownicy folder jest na pulpicie, konsola PowerShell otworzy się w nim."
+    $l2.Location = '15,40'; $l2.Size = '520,50'; $l2.ForeColor = [System.Drawing.Color]::DarkRed
+    $cbNet3 = New-Object System.Windows.Forms.CheckBox
+    $cbNet3.Text = 'Internet'; $cbNet3.Location = '15,95'; $cbNet3.Size = '430,24'; $cbNet3.Checked = $opt.Internet
+    $bRun3 = New-Object System.Windows.Forms.Button
+    $bRun3.Text = 'Uruchom'; $bRun3.Location = '15,140'; $bRun3.Size = '110,30'; $bRun3.DialogResult = 'OK'
+    $bCancel3 = New-Object System.Windows.Forms.Button
+    $bCancel3.Text = 'Anuluj'; $bCancel3.Location = '425,140'; $bCancel3.Size = '100,30'; $bCancel3.DialogResult = 'Cancel'
+    $cf.Controls.AddRange(@($l1, $l2, $cbNet3, $bRun3, $bCancel3))
+    $cf.AcceptButton = $bRun3; $cf.CancelButton = $bCancel3
+    if ($cf.ShowDialog() -ne 'OK') { exit }
+    $downloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
+    if ($Folder.Length -le 3 -or $Folder.TrimEnd('\') -ieq $downloads.TrimEnd('\')) {
+        if ((Msg "Wybrałeś $Folder - piaskownica dostanie pełny dostęp (zapis i usuwanie) do całego tego folderu. Kontynuować?" 'YesNo' 'Warning') -ne 'Yes') { exit }
+    }
+    [void](Start-ConsoleRun $Folder $cbNet3.Checked)
+    exit
 }
 
 # ---------------------------------------------------------------- tryb: plik wskazany (menu kontekstowe)

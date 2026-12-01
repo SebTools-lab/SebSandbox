@@ -41,32 +41,6 @@ if (Test-Path -LiteralPath $kitDir) {
     }
 }
 
-# ---------- Biblioteki dla gier (Kit\Redist z pc): Visual C++ 2015-2022 x64/x86, DirectX 9-11 (June 2010) ----------
-# instalowane PRZED zdjęciem stanu systemu, więc nie pojawiają się w raporcie jako zmiany testowanego programu
-$redist = Join-Path $kitDir 'Redist'
-if (Test-Path -LiteralPath $redist) {
-    $rf = New-Object System.Windows.Forms.Form
-    $rf.Text = 'SebSandbox'; $rf.TopMost = $true; $rf.Size = '460,110'; $rf.StartPosition = 'CenterScreen'; $rf.FormBorderStyle = 'FixedDialog'; $rf.ControlBox = $false
-    $rl = New-Object System.Windows.Forms.Label; $rl.Dock = 'Fill'; $rl.TextAlign = 'MiddleCenter'; $rl.Text = 'Instaluję biblioteki dla gier (Visual C++, DirectX)...'
-    $rf.Controls.Add($rl); $rf.Show(); $rf.Refresh()
-    $redistLog = @()
-    foreach ($v in 'vc_redist.x64.exe', 'vc_redist.x86.exe') {
-        $f = Join-Path $redist $v
-        if (Test-Path -LiteralPath $f) {
-            $p = Start-Process -FilePath $f -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
-            $redistLog += "$v=$($p.ExitCode)"
-        }
-    }
-    $dxs = Join-Path $redist 'DirectX\DXSETUP.exe'
-    if (Test-Path -LiteralPath $dxs) {
-        $rl.Text = 'Instaluję DirectX (to chwilę trwa)...'; $rf.Refresh()
-        $p = Start-Process -FilePath $dxs -ArgumentList '/silent' -WorkingDirectory (Split-Path $dxs) -Wait -PassThru
-        $redistLog += "DirectX=$($p.ExitCode)"
-    }
-    $rf.Close()
-    $auditInfo += 'Biblioteki dla gier zainstalowane przed testem (kody wyjścia, 0/3010 = OK): ' + ($redistLog -join ', ')
-}
-
 # ---------- Target ----------
 $targetFile = Join-Path $inDir 'target.txt'
 $appMode = Test-Path -LiteralPath $targetFile
